@@ -221,12 +221,14 @@ An exact fit is the smoothest grid that passes through the points, and the `solv
 chooses how it is found. `:cholesky` factorizes a sparse system in the knot values. It is
 cheap in one and two dimensions, but from three on the factorization fills in, and its memory
 and time grow steeply with the grid. `:dual` finds the grid of `:cholesky`, to within the
-tolerance of its iteration, from a dense system with one unknown per data point, so its cost
-follows the number of points and not the grid, which is what makes exact fits practical in
-four dimensions and above. `:qr` is a slower sparse
-least-squares solve that lowers the roundoff floor of the wide kernels; it is for chasing the
-last digits with `kernel = :b7`, and its memory limits it to small grids from three
-dimensions up.
+tolerance of its iteration, from a dense system with one unknown per data point. Nothing is
+factorized on the grid, which is what makes exact fits practical in four dimensions and
+above. Its time still grows with the grid, because every step works along the axes of the
+whole grid, and the
+[high-dimensions benchmark](../benchmarks/julia/high-dimensions.qmd#scattered-data-in-four-to-six-dimensions)
+measures it. `:qr` is a slower sparse least-squares solve that lowers the roundoff floor of
+the wide kernels; it is for chasing the last digits with `kernel = :b7`, and its memory
+limits it to small grids from three dimensions up.
 
 The default, `solver = :auto`, uses `:cholesky` in one and two dimensions and `:dual` from
 three. `:dual` needs a uniform grid, `Float64` data, and more points than there are
@@ -267,6 +269,28 @@ println()
 @printf("The two grids differ by at most %.1e relative to the largest knot value.\n",
         maximum(abs, vc .- vd) / maximum(abs, vc))
 ```
+
+## Choosing the kernel
+
+The `kernel` keyword sets the kernel that the grid is fitted with. The fitted grid should be
+interpolated with the same kernel, which `convolution_interpolation(points, values)` does by
+itself. The default depends on the mode and the dimension. On a uniform grid a `:smooth` fit,
+and an `:exact` fit in one dimension, use `:b5` up to three dimensions. An `:exact` fit from
+two dimensions up uses the narrow kernels, `:a4` in two and three dimensions and `:a3` from
+four. The grid is then mostly gaps between the points, where the roughness order `q` sets the
+accuracy and the order of the kernel hardly matters. On a nonuniform grid the choice is `:n3`
+or one of the `b` kernels.
+
+An `:exact` fit on a uniform grid also accepts `:a1`, the linear kernel, which `:smooth` does
+not. It has no ghost points, and a data point touches two knots per axis where `:a3` touches
+four, so in $N$ dimensions each point couples to $2^N$ knots instead of $4^N$. The data are
+still reproduced to rounding, and `q` still decides the knot values in the gaps, but between
+the knots the interpolant is linear: it is less accurate than the wider kernels, and its
+derivative is not continuous. It needs at least `q + 1` knots per axis. Up to three dimensions
+the default kernels are the better choice. `:a1` is for the dimensions where the wider kernels
+become too expensive, and the
+[high-dimensions benchmark](../benchmarks/julia/high-dimensions.qmd) compares it with `:a3`
+in four to six dimensions.
 
 The [scattered-data benchmark](../benchmarks/julia/scattered.qmd) compares both modes with
 the radial basis function and natural-neighbour packages on accuracy, time, and what the fit

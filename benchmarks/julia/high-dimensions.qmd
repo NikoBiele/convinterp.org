@@ -1,6 +1,6 @@
 ---
 title: "High dimensions"
-subtitle: "ConvolutionInterpolations.jl against Interpolations.jl on grids of two to five dimensions"
+subtitle: "ConvolutionInterpolations.jl against Interpolations.jl on grids of two to five dimensions, and scattered data in four to six"
 engine: julia
 ---
 
@@ -10,8 +10,9 @@ package that interpolates on grids in any dimension. A separable kernel of width
 touches $w^N$ grid values per evaluation, so the cost of a wide kernel grows fast with the
 dimension while its accuracy does not: this page measures both. First the cost and the
 accuracy of every method at the same per-axis resolution from two to five dimensions, then
-convergence and time to accuracy in three dimensions, and finally lazy construction, which
-is what makes large grids in many dimensions affordable to build at all.
+convergence and time to accuracy in three dimensions, then lazy construction, which is what
+makes large grids in many dimensions affordable to build at all. The last section leaves the
+grid: scattered data fitted exactly in four to six dimensions, with two kernels.
 
 ```{julia}
 #| code-fold: true
@@ -225,6 +226,101 @@ Evaluation in the interior is the same in both modes; near the boundary a lazy i
 computes its ghost values on the fly, so eager is the faster choice when boundary cells are
 evaluated often.
 
+## Scattered data in four to six dimensions
+
+The interpolants above need data on a grid. Scattered points are fitted with an exact fit,
+which the [scattered-data page](../../concepts/scattered.qmd#solving-an-exact-fit) describes.
+From three dimensions up it solves a dense system with one unknown per data point, so its
+cost follows the number of points, while the grid that it fills still grows with the
+dimension. This section fits the same points with two kernels: `:a3`, the default from four
+dimensions, and `:a1`, the linear kernel, which touches $2^N$ knots per point where `:a3`
+touches $4^N$. Everything else is left at its default, the roughness order `q` and the grid
+density `oversample` included, so both kernels are fitted on the same grid.
+
+The points are random in $[-1, 1]^N$, with more of them in the higher dimensions. There are
+two test functions, the Runge function of this page and a sum of sines along the axes. The
+error is the root mean square at fresh test points, and the largest deviation at the data
+points shows whether the data were reproduced. A fit takes seconds here, so each one is timed
+once, after a small fit that compiles the solver, and not sampled with Chairmarks as in the
+other sections.
+
+```{julia}
+#| code-fold: true
+#| code-summary: "The scattered study"
+# the second test function, a sum of sines along the axes
+sines(x...) = sum(sin, x)
+
+# the root mean square of a vector of errors
+rms(v) = sqrt(sum(abs2, v) / length(v))
+
+# n random data points in [-1, 1]^N, as an N × n matrix, from a seeded generator
+datapoints(N, n) = 2 .* rand(MersenneTwister(2), N, n) .- 1
+
+# one exact fit of the values at the points P with the kernel k, everything else at its
+# default: the call returns the interpolant of the fitted grid, and it is timed once
+function timed_fit(P, vals, k)
+    res = @timed convolution_interpolation(P, vals; mode = :exact, kernel = k)   # the fit and its interpolant
+    return (itp = res.value, time = res.time)                                    # the interpolant and the seconds
+end
+
+# the fits of one dimension: N dimensions, n data points, m test points, every function in
+# funs with every kernel in kernels; returns one row of results per function
+function scattered_dimension(N, n, m, funs, kernels)
+    P = datapoints(N, n)                                   # the data points, shared by all fits
+    T = testpoints(N, m).P                                 # fresh test points, clear of the boundary
+    nw = div(n, 5)                                         # the number of points in the warm-up fit
+    Pw = P[:, 1:nw]                                        # the first points, for the warm-up
+    valsw = [funs[1].second(p...) for p in eachcol(Pw)]    # the first function's values at them
+    for k in kernels
+        timed_fit(Pw, valsw, k)                            # compiles the solver for this dimension and kernel
+    end
+    return map(funs) do (name, fun)
+        vals = [fun(p...) for p in eachcol(P)]             # the trusted values at the data points
+        exact = [fun(p...) for p in eachcol(T)]            # the exact values at the test points
+        fits = map(kernels) do k
+            fit = timed_fit(P, vals, k)                    # the timed fit
+            (time = fit.time,                                   # seconds for the fit
+             err = rms(evalpts(fit.itp, T) .- exact),           # rms error at the test points
+             dev = maximum(abs, evalpts(fit.itp, P) .- vals))   # largest deviation at the data points
+        end
+        (N = N, n = n, name = name, fits = fits)           # one row: the case and a result per kernel
+    end
+end
+
+sc_funs = ["Runge" => f, "sum of sines" => sines]          # the two test functions
+sc_kernels = (:a1, :a3)                                    # the linear kernel and the default
+sc_cases = [(4, 1000), (5, 1500), (6, 2000)]               # dimension and number of data points
+sc_rows = reduce(vcat, [scattered_dimension(N, n, 2000, sc_funs, sc_kernels) for (N, n) in sc_cases]);
+```
+
+```{julia}
+#| echo: false
+#| output: asis
+println("| dimension | points | function | rms error `:a1` | rms error `:a3` | fit time `:a1` | fit time `:a3` | largest deviation at the points |")
+println("|:--|--:|:--|--:|--:|--:|--:|--:|")
+for r in sc_rows
+    a1, a3 = r.fits                                        # the results, in the order of sc_kernels
+    @printf("| %dD | %d | %s | %.1e | %.1e | %s | %s | %.1e |\n", r.N, r.n, r.name,
+            a1.err, a3.err, fmt(a1.time), fmt(a3.time), max(a1.dev, a3.dev))
+end
+println()                                                  # ends the table
+println("The fits ran on ", Threads.nthreads(), Threads.nthreads() == 1 ? " Julia thread" : " Julia threads",
+        ". The solver spreads its work over the Julia threads, so a fit is faster when Julia is started with more of them.")
+```
+
+Both kernels reproduce the data to rounding in every case, as the last column shows. Between
+the points `:a3` is the more accurate in every row. The gap is larger on the sum of sines
+than on the Runge function, where it narrows as the dimension grows. In four dimensions the
+two kernels take the same time, to within the scatter of a single measurement, and in five
+and six dimensions `:a1` is the faster. The linear kernel therefore buys time and not
+accuracy, and only from five dimensions up.
+
+The fit time grows far faster than the number of points from four to six dimensions, so the
+dimension itself carries much of the cost, through the grid and the stencil. The keyword
+that reaches higher dimensions is `oversample`: a lower value gives fewer knots per axis and
+a smaller grid, which resolves less between the points. With `:a1` the grid can shrink to
+`q + 1` knots per axis, so a lower `q` extends the range further.
+
 ## Choosing a kernel in many dimensions
 
 - The default kernel follows the dimension for this reason: `:b7` in one and two dimensions,
@@ -238,5 +334,9 @@ evaluated often.
 - A grid uniform along some axes and nonuniform along others, or with different kernels per
   axis, costs each axis its own kernel's width and no more; the
   [concept page](../../concepts/interpolation.qmd) has the per-axis keywords.
+- For scattered data the exact fit uses `:a3` by default from four dimensions. `:a1` fits
+  faster from five dimensions up and is less accurate between the points, and a lower
+  `oversample` shrinks the grid of either fit; the
+  [scattered-data page](../../concepts/scattered.qmd#choosing-the-kernel) has the keywords.
 
 {{< include _versions.qmd >}}
